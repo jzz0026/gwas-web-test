@@ -419,7 +419,8 @@
                 taskMessage.textContent = formatTaskMessage(task.message) || '-';
 
                 if (task.status === 'completed' && task.downloadUrl) {
-                    downloadBtn.href = task.downloadUrl;
+                    // relative link: works from whatever address the page was opened (localhost, tunnel, domain)
+                    downloadBtn.href = '/api/download/' + encodeURIComponent(task.id);
                     downloadPanel.classList.add('show');
                 } else {
                     downloadPanel.classList.remove('show');

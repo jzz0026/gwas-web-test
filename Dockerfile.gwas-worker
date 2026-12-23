@@ -13,7 +13,10 @@ RUN apt-get update && \
         r-cran-matrixcalc \
         wget \
         unzip \
-        libgfortran3 && \
+        libgfortran3 \
+        python3 \
+        python3-matplotlib \
+        bowtie && \
     rm -rf /var/lib/apt/lists/*
 
 # Keep both python and pip commands available in the container.

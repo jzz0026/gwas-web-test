@@ -1,0 +1,14 @@
+# Build context for the web app image (Dockerfile: COPY . .).
+# The app only reads small files under gwasScripts/ (example phenotypes, kmers_table.names);
+# the k-mer tables, kinships and reference indexes are used by the worker through the ./gwasScripts mount.
+node_modules
+uploads
+.env
+.git
+gwasScripts/**/kmers_table.table
+gwasScripts/**/kmers_table.kinship
+gwasScripts/**/reference
+gwasScripts/**/*.zip
+gwasScripts/external_programs
+gwasScripts/bin
+gwasScripts/build

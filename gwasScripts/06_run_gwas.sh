@@ -20,8 +20,15 @@ set -e
 #   conda install -c conda-forge libgfortran=3.0.0
 # (On older Ubuntu/Debian you can use: sudo apt install libgfortran3)
 
+#
+# Per-dataset settings come from the environment (server.js sets them for the selected dataset):
+#   GWAS_DATASET_DIR    directory holding kmers_table.{table,names,kinship}   (default ./E_Coli_1)
+#   GWAS_KMERS_NUMBER   k-mers kept from step 1 for exact GEMMA tests          (default 100000)
+#                       Voichek & Weigel 2020: ~10,000 for A. thaliana, 100,000 for maize/tomato
+
 KMER_LENGTH="$1"
 DATASET_DIR="${GWAS_DATASET_DIR:-./E_Coli_1}"
+KMERS_NUMBER="${GWAS_KMERS_NUMBER:-100000}"
 PHENO_FILE="${2:-$DATASET_DIR/resistence.pheno}"   # default E. coli phenotype file
 THREADS="${3:-8}"
 OUTDIR="${4:-output_dir}"
@@ -53,6 +60,16 @@ fi
 rm -rf "$OUTDIR"
 EXTRA_ARGS=()
 [[ "$5" == "--dont_remove_intermediates" ]] && EXTRA_ARGS+=(--dont_remove_intermediates)
-python2.7 ./kmers_gwas.py --pheno "$PHENO_FILE" --kmers_number 100000 --kmers_table "$DATASET_DIR/kmers_table" -l "$KMER_LENGTH" -p "$THREADS" --outdir "$OUTDIR" --gemma_path ./external_programs/gemma_0_96 "${EXTRA_ARGS[@]}"
+echo "Dataset: $DATASET_DIR   kmers_number: $KMERS_NUMBER   threads: $THREADS"
+python2.7 ./kmers_gwas.py --pheno "$PHENO_FILE" --kmers_number "$KMERS_NUMBER" --kmers_table "$DATASET_DIR/kmers_table" -l "$KMER_LENGTH" -p "$THREADS" --outdir "$OUTDIR" --gemma_path ./external_programs/gemma_0_96 "${EXTRA_ARGS[@]}"
+
+# Summary report (figures, significant k-mers, Manhattan plot if the dataset has reference/genome.*.ebwt).
+# A failed report does not fail the run: the kmersGWAS results above are complete.
+if python3 ./07_report.py --outdir "$OUTDIR" --dataset "$DATASET_DIR" --pheno "$PHENO_FILE" --threads "$THREADS" \
+     --label "${GWAS_DATASET_LABEL:-}"; then
+  echo "Report: $OUTDIR/report/report.html"
+else
+  echo "WARNING: report generation failed; kmersGWAS results are in $OUTDIR" >&2
+fi
 
 echo "GWAS run complete. See $OUTDIR for results."

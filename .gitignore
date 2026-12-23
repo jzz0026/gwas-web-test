@@ -36,3 +36,8 @@ coverage/
 # Production
 .next
 out
+
+# Large dataset files: obtain separately (see README, "A. thaliana dataset")
+gwasScripts/A_thaliana_1001G/kmers_table.table
+gwasScripts/A_thaliana_1001G/kmers_table.kinship
+gwasScripts/A_thaliana_1001G/reference/
