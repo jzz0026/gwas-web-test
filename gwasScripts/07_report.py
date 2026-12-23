@@ -87,6 +87,7 @@ def map_kmers(kmers, index, threads, workdir):
                 if c[2] != "*":
                     hits[c[0]].append((c[2], int(c[3]) + len(c[9]) // 2))
     os.remove(fa)
+    os.remove(sam)      # intermediate: positions of the significant k-mers are in significant_kmers.tsv
     return hits, chroms
 
 
