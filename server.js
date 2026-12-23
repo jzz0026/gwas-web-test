@@ -6,6 +6,7 @@ const { execFile } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
+const { accessionsFromTable, preparePhenotype } = require('./lib/phenotype');
 require('dotenv').config();
 
 const app = express();
@@ -56,7 +57,7 @@ app.use(bodyParser.urlencoded({ limit: '50mb', extended: true }));
 app.use(express.static('public'));
 
 // Create uploads directory
-const uploadsDir = path.join(__dirname, 'uploads');
+const uploadsDir = process.env.UPLOADS_DIR || path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir);
 }
@@ -187,6 +188,7 @@ function loadState() {
             task.completedAt = new Date();
             task.message = '❌ Task failed: input file was lost when the server restarted. Please submit it again.';
             taskLogs[taskId].push(`${now()} ❌ Input file missing after server restart`);
+            sendFailureEmail(task, 'The input file was lost when the server restarted. Please submit it again.');
             return;
         }
 
@@ -337,6 +339,18 @@ async function createTaskResultArchive(containerName, taskId) {
 }
 
 /**
+ * Delete a task's raw output and input copy from the worker, once its archive is on the host.
+ * A failure here is logged but does not fail the task.
+ */
+async function removeWorkerFiles(containerName, taskId, remoteInputPath) {
+    try {
+        await runCommand('docker', ['exec', containerName, 'rm', '-rf', `/data/output/output_${taskId}`, remoteInputPath]);
+    } catch (error) {
+        console.warn(`[Task ${taskId}] Failed to remove raw output from the worker: ${error.message}`);
+    }
+}
+
+/**
  * Execute command (no shell; avoid injection risk)
  */
 function runCommand(command, args = []) {
@@ -417,141 +431,37 @@ function validateTargetPath(targetPath) {
 }
 
 /**
- * Validate and parse two-column table data
+ * Accession IDs a dataset accepts: its accession list, or the accessions of its example phenotype
  */
-function validateAndParseTableData(tableData) {
-    if (!tableData || typeof tableData !== 'string') {
-        return { ok: false, message: 'Table content cannot be empty' };
+function loadAllowedAccessions(dataset) {
+    const filePath = dataset.accessionsFilePath || dataset.phenoFilePath;
+    if (!fs.existsSync(filePath)) {
+        return { ok: false, message: `Accession list not found for ${dataset.label}` };
     }
 
-    const lines = tableData
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
-
-    if (lines.length === 0) {
-        return { ok: false, message: 'Table content cannot be empty' };
-    }
-
-    const rows = [];
-    for (let i = 0; i < lines.length; i++) {
-        const rawLine = lines[i];
-        const columns = rawLine.split(/\t|,/).map((col) => col.trim());
-
-        if (columns.length !== 2) {
-            return {
-                ok: false,
-                message: `Line ${i + 1} does not have exactly two columns`
-            };
-        }
-
-        if (!columns[0] || !columns[1]) {
-            return {
-                ok: false,
-                message: `Line ${i + 1} contains empty values`
-            };
-        }
-
-        // Allow letters, numbers, spaces and common symbols; reject obvious command-injection characters
-        const illegalPattern = /[;&|`$<>]/;
-        if (illegalPattern.test(columns[0]) || illegalPattern.test(columns[1])) {
-            return {
-                ok: false,
-                message: `Line ${i + 1} contains illegal characters (;&|\`$<>)`
-            };
-        }
-
-        rows.push({ col1: columns[0], col2: columns[1] });
-    }
-
-    return { ok: true, rows, rowCount: rows.length };
-}
-
-function extractAccessionsFromRows(rows) {
-    if (!Array.isArray(rows) || rows.length === 0) {
-        return [];
-    }
-
-    const firstValue = String(rows[0].col1 || '').trim().toLowerCase();
-    const dataRows = firstValue === 'accession_id' ? rows.slice(1) : rows;
-
-    return dataRows
-        .map((row) => String(row.col1 || '').trim())
-        .filter((value) => value.length > 0);
-}
-
-function validateAccessionsAgainstExampleRows(inputRows, grainKey) {
-    const example = getExampleGrainConfig(grainKey);
-    if (!example) {
-        return {
-            ok: false,
-            message: 'Please select a valid grain example before submitting'
-        };
-    }
-
-    let exampleAccessions;
-    if (example.accessionsFilePath) {
+    const content = fs.readFileSync(filePath, 'utf8');
+    if (dataset.accessionsFilePath) {
         // one accession_id per line (kmers_table.names)
-        if (!fs.existsSync(example.accessionsFilePath)) {
-            return {
-                ok: false,
-                message: `Accession list not found for ${example.label}`
-            };
-        }
-        exampleAccessions = new Set(fs.readFileSync(example.accessionsFilePath, 'utf8')
-            .split('\n').map((line) => line.trim()).filter((line) => line.length > 0));
-    } else {
-        if (!fs.existsSync(example.phenoFilePath)) {
-            return {
-                ok: false,
-                message: `Example file not found: ${example.phenoFilePath}`
-            };
-        }
-
-        const exampleContent = fs.readFileSync(example.phenoFilePath, 'utf8');
-        const exampleValidation = validateAndParseTableData(exampleContent);
-        if (!exampleValidation.ok) {
-            return {
-                ok: false,
-                message: `Example file format is invalid for ${example.label}`
-            };
-        }
-        exampleAccessions = new Set(extractAccessionsFromRows(exampleValidation.rows));
+        const accessions = content.split('\n').map((line) => line.trim()).filter(Boolean);
+        return { ok: true, accessions: new Set(accessions) };
     }
 
-    const inputAccessions = extractAccessionsFromRows(inputRows);
-    if (inputAccessions.length === 0) {
-        return {
-            ok: false,
-            message: 'Input table must contain at least one accession_id row'
-        };
-    }
+    const parsed = accessionsFromTable(content);
+    return parsed.ok ? parsed : { ok: false, message: `Example file format is invalid for ${dataset.label}` };
+}
 
-    const missingAccessions = [];
+function isValidEmail(email) {
+    // One address only: no separators that would add more recipients
+    return typeof email === 'string' && email.length <= 254 && /^[^\s@,;<>"]+@[^\s@,;<>"]+$/.test(email);
+}
 
-    for (const accession of inputAccessions) {
-        if (!exampleAccessions.has(accession)) {
-            missingAccessions.push(accession);
-        }
-    }
-
-    if (missingAccessions.length > 0) {
-        const preview = missingAccessions.slice(0, 10).join(', ');
-        const suffix = missingAccessions.length > 10
-            ? ` (and ${missingAccessions.length - 10} more)`
-            : '';
-
-        return {
-            ok: false,
-            message: `accession_id check failed for ${example.label}. Missing accession_id values: ${preview}${suffix}`
-        };
-    }
-
-    return {
-        ok: true,
-        exampleLabel: example.label,
-        checkedCount: inputAccessions.length
-    };
+function escapeHtml(value) {
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 /**
@@ -621,9 +531,13 @@ async function executeRunnerTask(sharedContainerName, inputFilePath, taskId, gra
                     if (stderr) {
                         addLog(`Error log:\n${stderr}`);
                     }
+                    // Prefer the script's own "Error: ..." line to the full docker command
+                    const reasons = String(stderr || '').split('\n').filter((line) => line.startsWith('Error: '));
                     reject({
                         success: false,
-                        message: error.message,
+                        message: reasons.length > 0
+                            ? reasons[reasons.length - 1].slice('Error: '.length)
+                            : 'GWAS analysis failed; see the execution log',
                         stderr,
                         stdout
                     });
@@ -675,9 +589,9 @@ async function sendNotificationEmail(email, taskId, taskName, status, message, d
         html: `
             <h2>Task Processing Complete</h2>
             <p><strong>Task ID:</strong> ${taskId}</p>
-            <p><strong>Task Name:</strong> ${taskName}</p>
+            <p><strong>Task Name:</strong> ${escapeHtml(taskName)}</p>
             <p><strong>Status:</strong> <span style="color: ${statusColor};">${statusText}</span></p>
-            <p><strong>Details:</strong> ${message}</p>
+            <p><strong>Details:</strong> ${escapeHtml(message)}</p>
             ${downloadUrl ? `<p><a href="${downloadUrl}" style="background: #667eea; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px; display: inline-block;">📥 Download Results</a></p>` : ''}
             <hr>
             <p style="color: #999; font-size: 12px;">This is an auto-generated email. Do not reply directly.</p>
@@ -695,9 +609,17 @@ async function sendNotificationEmail(email, taskId, taskName, status, message, d
 }
 
 /**
+ * Tell the user that a task failed, with a link to its log
+ */
+function sendFailureEmail(task, reason) {
+    return sendNotificationEmail(task.email, task.id, task.taskName, 'failed',
+        `${reason} (log: ${BASE_URL}/task/${task.id})`);
+}
+
+/**
  * Send task-received confirmation email right after upload is accepted
  */
-async function sendTaskReceivedEmail(email, taskId, taskName, status, queuePosition) {
+async function sendTaskReceivedEmail(email, taskId, taskName, status, queuePosition, warnings = []) {
     const statusLabel = status === 'running' ? 'Running' : 'Queued';
     const queueText = status === 'queued'
         ? `<p><strong>Queue Position:</strong> ${queuePosition}</p>`
@@ -711,9 +633,10 @@ async function sendTaskReceivedEmail(email, taskId, taskName, status, queuePosit
             <h2>Task Accepted</h2>
             <p>Your upload was received successfully and the task has been created.</p>
             <p><strong>Task ID:</strong> ${taskId}</p>
-            <p><strong>Task Name:</strong> ${taskName}</p>
+            <p><strong>Task Name:</strong> ${escapeHtml(taskName)}</p>
             <p><strong>Current Status:</strong> ${statusLabel}</p>
             ${queueText}
+            ${warnings.map((warning) => `<p><strong>Note:</strong> ${escapeHtml(warning)}</p>`).join('')}
             <p><strong>Track your task:</strong> <a href="${BASE_URL}/task/${taskId}">${BASE_URL}/task/${taskId}</a></p>
             <p style="color: #999; font-size: 12px;">Status API (JSON): ${BASE_URL}/api/status/${taskId}</p>
             <hr>
@@ -786,7 +709,7 @@ async function processTask(taskId) {
         task.stage = 'gwas';
         task.progress = 80;
         task.message = 'Running GWAS analysis script...';
-        const runnerResult = await executeRunnerTask(containerName, copyResult.remoteFilePath, task.id, task.selectedGrain);
+        await executeRunnerTask(containerName, copyResult.remoteFilePath, task.id, task.selectedGrain);
 
         task.stage = 'archive';
         task.progress = 92;
@@ -798,6 +721,7 @@ async function processTask(taskId) {
         task.downloadUrl = archiveResult.downloadUrl;
         task.archiveExpiresAt = new Date(Date.now() + ARCHIVE_RETENTION_MS).toISOString();
         taskLogs[taskId].push(`[${new Date().toLocaleTimeString()}] ✅ Archive ready: ${archiveResult.archiveFileName}`);
+        await removeWorkerFiles(containerName, task.id, copyResult.remoteFilePath);
 
         await sleep(Math.max(500, Math.floor(PROCESSING_DELAY_MS / 2)));
         task.status = 'completed';
@@ -812,7 +736,7 @@ async function processTask(taskId) {
             task.id,
             task.taskName,
             'success',
-            `GWAS analysis completed successfully. Processed ${task.rowCount} rows. Results at ${runnerResult.outputPath}.`,
+            `GWAS analysis completed successfully. Processed ${task.rowCount} rows. Results can be downloaded for ${ARCHIVE_RETENTION_DAYS} days.`,
             archiveResult.downloadUrl
         );
 
@@ -825,6 +749,7 @@ async function processTask(taskId) {
         task.message = `❌ Task failed: ${error.message || 'Unknown error'}`;
 
         console.error(`[Task ${task.id}] ❌ Failed:`, error);
+        await sendFailureEmail(task, error.message || 'Unknown error');
     } finally {
         // Stop container
         try {
@@ -888,7 +813,7 @@ function tryStartQueuedTasks() {
  */
 app.post('/api/upload', async (req, res) => {
     try {
-        const { email, targetPath, taskName, tableData, rowCount, selectedGrain } = req.body;
+        const { email, targetPath, taskName, tableData, selectedGrain } = req.body;
         const taskId = uuidv4();
 
         // Validate input
@@ -896,6 +821,13 @@ app.post('/api/upload', async (req, res) => {
             return res.status(400).json({
                 success: false,
                 message: 'Missing required fields'
+            });
+        }
+
+        if (!isValidEmail(email)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Please enter one valid email address'
             });
         }
 
@@ -907,26 +839,27 @@ app.post('/api/upload', async (req, res) => {
             });
         }
 
-        const tableValidation = validateAndParseTableData(tableData);
-        if (!tableValidation.ok) {
+        const dataset = getExampleGrainConfig(selectedGrain);
+        if (!dataset) {
             return res.status(400).json({
                 success: false,
-                message: tableValidation.message
+                message: 'Please select a valid grain example before submitting'
             });
         }
 
-        if (!selectedGrain || typeof selectedGrain !== 'string' || !selectedGrain.trim()) {
-            return res.status(400).json({
+        const allowed = loadAllowedAccessions(dataset);
+        if (!allowed.ok) {
+            return res.status(500).json({
                 success: false,
-                message: 'Please select a grain example before submitting'
+                message: allowed.message
             });
         }
 
-        const accessionValidation = validateAccessionsAgainstExampleRows(tableValidation.rows, selectedGrain);
-        if (!accessionValidation.ok) {
+        const phenotype = preparePhenotype(tableData, allowed.accessions, dataset.label);
+        if (!phenotype.ok) {
             return res.status(400).json({
                 success: false,
-                message: accessionValidation.message
+                message: phenotype.message
             });
         }
 
@@ -935,13 +868,14 @@ app.post('/api/upload', async (req, res) => {
             id: taskId,
             email,
             targetPath: targetPathValidation.value,
-            taskName: taskName || 'Untitled Task',
+            taskName: String(taskName || 'Untitled Task').slice(0, 200),
             selectedGrain: String(selectedGrain || '').toLowerCase(),
             status: 'queued',
             stage: 'queue',
             queuePosition: taskQueue.length + 1,
             createdAt: new Date(),
-            rowCount: tableValidation.rowCount || rowCount || 0,
+            rowCount: phenotype.rowCount,
+            warnings: phenotype.warnings,
             processedRows: 0,
             progress: 0,
             archiveFilePath: null,
@@ -952,10 +886,10 @@ app.post('/api/upload', async (req, res) => {
         };
 
         // Generate temporary input file
-        const fileName = `table_${taskId}.csv`;
+        const fileName = `table_${taskId}.tsv`;
         const filePath = path.join(uploadsDir, fileName);
         
-        fs.writeFileSync(filePath, tableData);
+        fs.writeFileSync(filePath, phenotype.table);
         tasks[taskId].filePath = filePath;
         console.log(`[Task ${taskId}] File saved: ${filePath}`);
 
@@ -974,7 +908,8 @@ app.post('/api/upload', async (req, res) => {
             taskId,
             acceptedTask?.taskName || 'Untitled Task',
             acceptedStatus,
-            acceptedQueuePosition
+            acceptedQueuePosition,
+            phenotype.warnings
         );
 
         // Return response immediately
@@ -985,6 +920,7 @@ app.post('/api/upload', async (req, res) => {
             queuePosition: tasks[taskId].queuePosition,
             activeTaskCount,
             queuedTaskCount: taskQueue.length,
+            warnings: phenotype.warnings,
             message: 'Task received and queued for processing...'
         });
 
@@ -1020,6 +956,7 @@ app.get('/api/status/:taskId', (req, res) => {
             progress: task.progress,
             taskName: task.taskName,
             rowCount: task.rowCount,
+            warnings: task.warnings || [],
             processedRows: task.processedRows,
             queuePosition: task.status === 'queued' ? getQueuePosition(task.id) : 0,
             downloadUrl: task.downloadUrl || null,
@@ -1035,51 +972,15 @@ app.get('/api/status/:taskId', (req, res) => {
 });
 
 /**
- * API route: queue overview
+ * API route: queue overview. Public, so counts only: a task ID gives access to that task's log and results.
  */
 app.get('/api/queue', (req, res) => {
-    const runningTasks = Object.values(tasks)
-        .filter((task) => task && task.status === 'running')
-        .map((task) => ({
-            id: task.id,
-            taskName: task.taskName,
-            email: task.email,
-            stage: task.stage,
-            progress: task.progress,
-            rowCount: task.rowCount,
-            processedRows: task.processedRows,
-            startedAt: task.startedAt || null,
-            message: task.message
-        }));
-
-    const queuedTasks = taskQueue
-        .map((taskId, index) => {
-            const task = tasks[taskId];
-            if (!task) {
-                return null;
-            }
-
-            return {
-                id: task.id,
-                taskName: task.taskName,
-                email: task.email,
-                rowCount: task.rowCount,
-                queuePosition: index + 1,
-                createdAt: task.createdAt || null,
-                message: task.message
-            };
-        })
-        .filter(Boolean);
-
     res.json({
         success: true,
         activeTaskCount,
         maxConcurrentTasks: MAX_CONCURRENT_TASKS,
-        runningTaskCount: runningTasks.length,
-        queuedTaskCount: taskQueue.length,
-        queuedTaskIds: [...taskQueue],
-        runningTasks,
-        queuedTasks
+        runningTaskCount: Object.values(tasks).filter((task) => task && task.status === 'running').length,
+        queuedTaskCount: taskQueue.length
     });
 });
 

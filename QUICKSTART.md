@@ -67,19 +67,17 @@ Open http://localhost:8025 to view outgoing email in MailHog.
 ### CSV format
 
 ```csv
-gene_name,expression_level
-GENE001,2.5
-GENE002,3.8
-GENE003,1.2
+accession_id,phenotype_value
+ERR9353534,23.52
+ERR9353535,23.61
 ```
 
 ### Tab-separated format
 
 ```text
-gene_name	expression_level
-GENE001	2.5
-GENE002	3.8
-GENE003	1.2
+accession_id	phenotype_value
+ERR9353534	23.52
+ERR9353535	23.61
 ```
 
 ## Useful Commands

@@ -63,6 +63,23 @@ EXTRA_ARGS=()
 echo "Dataset: $DATASET_DIR   kmers_number: $KMERS_NUMBER   threads: $THREADS"
 python2.7 ./kmers_gwas.py --pheno "$PHENO_FILE" --kmers_number "$KMERS_NUMBER" --kmers_table "$DATASET_DIR/kmers_table" -l "$KMER_LENGTH" -p "$THREADS" --outdir "$OUTDIR" --gemma_path ./external_programs/gemma_0_96 "${EXTRA_ARGS[@]}"
 
+# kmers_gwas.py exits 0 even when it stops early or one of its steps fails, so check its outputs.
+if [[ -f "$OUTDIR/NOT_ENOUGH_DATA" ]]; then
+  echo "Error: too few accessions with a phenotype value (kmersGWAS needs at least 30)" >&2
+  exit 1
+fi
+for f in threshold_5per threshold_10per; do
+  if [[ ! -s "$OUTDIR/kmers/$f" ]]; then
+    echo "Error: kmersGWAS did not finish: kmers/$f is missing" >&2
+    exit 1
+  fi
+done
+ASSOC="$OUTDIR/kmers/output/phenotype_value.assoc.txt"   # gzipped unless intermediates are kept
+if [[ ! -s "$ASSOC.gz" && ! -s "$ASSOC" ]]; then
+  echo "Error: kmersGWAS did not finish: kmers/output/phenotype_value.assoc.txt.gz is missing" >&2
+  exit 1
+fi
+
 # Summary report (figures, significant k-mers, Manhattan plot if the dataset has reference/genome.*.ebwt).
 # A failed report does not fail the run: the kmersGWAS results above are complete.
 if python3 ./07_report.py --outdir "$OUTDIR" --dataset "$DATASET_DIR" --pheno "$PHENO_FILE" --threads "$THREADS" \

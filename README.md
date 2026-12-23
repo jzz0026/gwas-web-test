@@ -128,13 +128,11 @@ Content-Type: application/json
   "targetPath": "/data/input/",
   "taskName": "My Task",
   "selectedGrain": "ecoli1",
-  "tableData": "column1\tcolumn2\ndata1\tdata2\ndata3\tdata4",
-  "rowCount": 2
+  "tableData": "accession_id\tphenotype_value\nERR9353534\t23.52\nERR9353535\t23.61\n..."
 }
 ```
 
-Required fields: `email`, `targetPath`, `tableData`, `selectedGrain`.
-`rowCount` is optional metadata.
+Required fields: `email` (one address), `targetPath`, `tableData`, `selectedGrain`.
 
 Typical response:
 
@@ -159,6 +157,8 @@ The status payload includes queue position, progress/stage, and archive metadata
 ```http
 GET /api/queue
 ```
+
+Counts only. It does not list task IDs, because a task ID gives access to that task's log and results.
 
 ### Download result
 
@@ -188,7 +188,15 @@ GET /health
 
 ## Table Format
 
-Use exactly two columns per non-empty line.
+Two columns per line, `accession_id` and a numeric phenotype value, separated by tab or comma. A header line is
+optional, and any line ending works: the server converts the table to the tab-separated format with a header that
+kmersGWAS needs (`lib/phenotype.js`).
+
+A submission is rejected if a value is not a number, fewer than 30 accessions have a value (the kmersGWAS minimum), or
+all values are the same. Accepted with a warning on the task page and in the confirmation email:
+
+- missing values (`NA`, `NaN`, or `-9`, which GEMMA reads as missing): the row is left out
+- accessions listed more than once: kmersGWAS averages their values
 
 When uploading, `selectedGrain` must be one of the configured datasets (`ecoli1` or `athaliana`).
 The first column values are validated against the dataset's accession list (`kmers_table.names` for
@@ -220,6 +228,9 @@ Archives are deleted after `ARCHIVE_RETENTION_DAYS`; finished task records and t
 that. Keep `uploads/` on the host (the compose file already mounts `./uploads`) so this survives container rebuilds.
 
 Anyone who can open the page can submit tasks.
+
+After a task's archive is saved to `uploads/`, its raw output and input copy are deleted from the worker. The raw output
+of a failed task stays in the worker (`/data/output/output_<taskId>`) for troubleshooting.
 
 ## Result report
 
@@ -278,17 +289,17 @@ Resources: one A. thaliana task with 32 threads took ~18 min and up to ~90 GB RA
 CSV example:
 
 ```csv
-column1,column2
-data1,data2
-data3,data4
+accession_id,phenotype_value
+ERR9353534,23.52
+ERR9353535,23.61
 ```
 
 Tab-separated example:
 
 ```text
-column1	column2
-data1	data2
-data3	data4
+accession_id	phenotype_value
+ERR9353534	23.52
+ERR9353535	23.61
 ```
 
 ## Workflow
@@ -299,6 +310,16 @@ data3	data4
 4. Input file is copied into worker container.
 5. GWAS script is executed in container.
 6. User gets completion/failure email and can download results.
+
+## Tests
+
+```bash
+npm install
+npm test
+```
+
+The tests need Node.js 18+ but no Docker or mail server: they start the app with a stand-in `docker` command
+(`test/helpers/bin/docker`) and a local SMTP server. They do not run a real GWAS.
 
 ## SMTP Examples
 

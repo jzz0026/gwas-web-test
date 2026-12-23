@@ -653,9 +653,9 @@
                     <div class="field" id="fileUploadSection">
                         <label>File Upload Area</label>
                         <div class="upload-area" id="uploadArea">
-                            <div class="upload-text">Click or drag TSV/TXT file to upload</div>
-                            <div class="upload-hint">Only accepts TSV/TXT format with exactly 2 columns</div>
-                            <input type="file" id="fileInput" name="file" accept=".tsv,.txt,text/tab-separated-values">
+                            <div class="upload-text">Click or drag TSV, CSV or TXT file to upload</div>
+                            <div class="upload-hint">Exactly 2 columns: accession_id and a numeric phenotype value (NA for missing); at least 30 accessions</div>
+                            <input type="file" id="fileInput" name="file" accept=".tsv,.txt,.csv,text/tab-separated-values,text/csv">
                             <div class="file-name" id="fileName"></div>
                         </div>
                     </div>
@@ -1015,7 +1015,7 @@ ERR9353846\t22.05089619`
             // Large examples (e.g. A. thaliana) are not inlined: fetch them from the server once
             if (selectedValue && !exampleData[selectedValue]) {
                 try {
-                    const response = await fetch(`/api/examples/${selectedValue}/pheno`);
+                    const response = await fetch(`api/examples/${selectedValue}/pheno`);
                     if (response.ok) {
                         exampleData[selectedValue] = (await response.text()).trim();
                     }
@@ -1057,7 +1057,7 @@ ERR9353846\t22.05089619`
             e.preventDefault();
             const selectedValue = exampleSelect.value;
             if (selectedValue && exampleData[selectedValue]) {
-                const downloadUrl = `/api/examples/${selectedValue}/download`;
+                const downloadUrl = `api/examples/${selectedValue}/download`;
                 const url = downloadUrl;
                 const link = document.createElement('a');
                 link.href = url;
@@ -1161,7 +1161,7 @@ ERR9353846\t22.05089619`
 
         async function refreshQueueBoard() {
             try {
-                const response = await fetch('/api/queue');
+                const response = await fetch('api/queue');
                 const result = await response.json();
 
                 if (!response.ok || !result.success) {
@@ -1236,7 +1236,7 @@ ERR9353846\t22.05089619`
             progressFill.style.width = '5%';
 
             try {
-                const response = await fetch('/api/upload', {
+                const response = await fetch('api/upload', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json'
@@ -1255,7 +1255,7 @@ ERR9353846\t22.05089619`
 
                 if (response.ok) {
                     progressFill.style.width = '15%';
-                    window.location.href = '/task/' + encodeURIComponent(result.taskId);
+                    window.location.href = 'task/' + encodeURIComponent(result.taskId);
                 } else {
                     showMessage('Submission failed: ' + result.message, 'error');
                 }
