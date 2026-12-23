@@ -1,0 +1,28 @@
+#!/bin/bash
+# Stand-in for the docker CLI in tests: the "worker container" is the directory $FAKE_WORKER.
+# $FAKE_GWAS: ok | fail | real (run the real 06_run_gwas.sh; needs the kmersGWAS dependencies)
+map() { local s="${1//\/data\//$FAKE_WORKER/data/}"; s="${s//\/opt\/gwasScripts/$FAKE_SCRIPTS}"; printf '%s' "$s"; }
+echo "$*" >> "$FAKE_WORKER/calls"
+cmd="$1"; shift
+case "$cmd" in
+  inspect) echo true ;;
+  start|stop) ;;
+  cp) exec cp "$(map "${1#gwas-worker:}")" "$(map "${2#gwas-worker:}")" ;;
+  exec)
+    while [[ "$1" == -e ]]; do export "$(map "$2")"; shift 2; done
+    shift   # container name
+    if [[ "$1" == pkill ]]; then exit 1; fi
+    if [[ "$1" != bash ]]; then
+      args=(); for a in "$@"; do args+=("$(map "$a/")"); done
+      exec "${args[@]%/}"
+    fi
+    script="$(map "$3")"
+    case "$FAKE_GWAS" in
+      real) exec bash -c "$script" ;;
+      fail) echo "some noise" >&2; echo "Error: kmersGWAS did not finish" >&2; exit 1 ;;
+      *) sleep "${FAKE_SECONDS:-0}"
+         out=$(grep -o "$FAKE_WORKER/data/output/output_[a-f0-9-]*" <<< "$script")
+         mkdir -p "$out/report"; echo report > "$out/report/report.html" ;;
+    esac ;;
+  *) echo "fake docker: unsupported $cmd" >&2; exit 2 ;;
+esac

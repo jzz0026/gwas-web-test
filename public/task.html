@@ -253,7 +253,7 @@
                 <h1>GWAS Task Monitor</h1>
                 <small>Execution Logs and task progress</small>
             </div>
-            <a class="home-link" href="/">Back to Upload</a>
+            <a class="home-link" href="../">Back to Upload</a>
         </div>
     </header>
 
@@ -294,7 +294,7 @@
                     <span class="status-value" id="queuedCount">0</span>
                 </div>
             </div>
-            <div class="execution-message" id="taskMessage">Waiting for task updates...</div>
+            <div class="execution-message" id="taskMessage" style="white-space: pre-line;">Waiting for task updates...</div>
             <div class="queue-summary" id="queueSummary">Running: 0 | Queued: 0</div>
             <div class="download-panel" id="downloadPanel">
                 <span class="download-text">Result archive is ready.</span>
@@ -397,9 +397,9 @@
 
             try {
                 const [statusResp, logsResp, queueResp] = await Promise.all([
-                    fetch('/api/status/' + encodeURIComponent(taskId)),
-                    fetch('/api/logs/' + encodeURIComponent(taskId)),
-                    fetch('/api/queue')
+                    fetch('../api/status/' + encodeURIComponent(taskId)),
+                    fetch('../api/logs/' + encodeURIComponent(taskId)),
+                    fetch('../api/queue')
                 ]);
 
                 const statusResult = await statusResp.json();
@@ -416,11 +416,12 @@
                 progressValue.textContent = String(Number(task.progress || 0)) + '%';
                 queuePosition.textContent = String(task.queuePosition || 0);
                 processedRows.textContent = String(task.processedRows || 0) + '/' + String(task.rowCount || 0);
-                taskMessage.textContent = formatTaskMessage(task.message) || '-';
+                taskMessage.textContent = [formatTaskMessage(task.message) || '-']
+                    .concat((task.warnings || []).map((warning) => '⚠️ ' + warning)).join('\n');
 
                 if (task.status === 'completed' && task.downloadUrl) {
-                    // relative link: works from whatever address the page was opened (localhost, tunnel, domain)
-                    downloadBtn.href = '/api/download/' + encodeURIComponent(task.id);
+                    // relative links: work from whatever address the page was opened (localhost, tunnel, proxy subpath)
+                    downloadBtn.href = '../api/download/' + encodeURIComponent(task.id);
                     downloadPanel.classList.add('show');
                 } else {
                     downloadPanel.classList.remove('show');
