@@ -1,0 +1,4 @@
+Arabidopsis thaliana, 1,008 accessions of the 1001 Genomes Project (k-mer length 31).
+k-mer table and SNP-based kinship from Voichek Y, Weigel D (2020) Identifying genetic variants underlying phenotypic variation in plants without complete genomes. Nat Genet 52:534-540; data: Zenodo 3596255. Please cite this paper when using results from this dataset.
+Settings as in the paper: --kmers_number 10001, 100 permutations, MAF 0.05, MAC 5.
+Reference for k-mer positions: TAIR10 (Ensembl Plants), bowtie 1 with -a --best --strata.

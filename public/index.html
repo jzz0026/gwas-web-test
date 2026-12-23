@@ -612,14 +612,15 @@
                 <span>Choose Grain *</span>
                 <select id="exampleSelect" style="border: 1px solid var(--line); border-radius: 4px; padding: 5px 10px; background: #f5f7f8; color: #415963; cursor: pointer; font-size: 13px;">
                     <option value="">Select an example...</option>
-                    <option value="ecoli1">E. coli 1</option>
-                    <option value="ecoli2">E. coli 2</option>
+                    <option value="ecoli1">E. coli</option>
+                    <option value="athaliana">A. thaliana 1001G (1,008 accessions)</option>
                 </select>
                 <button type="button" id="togglePhenotypeBtn" style="margin-left: 8px; border: 1px solid #2a5d71; border-radius: 3px; padding: 5px 14px; cursor: pointer; font-size: 13px; font-weight: 700; color: #ecf7fc; background: linear-gradient(180deg, #2a6f89 0, #21586d 100%);" disabled>Hide example table</button>
                 <button type="button" id="downloadExampleBtn" style="margin-left: 8px; border: 1px solid #2a5d71; border-radius: 3px; padding: 5px 14px; cursor: pointer; font-size: 13px; font-weight: 700; color: #ecf7fc; background: linear-gradient(180deg, #2a6f89 0, #21586d 100%);" disabled>Download Example</button>
             </div>
             <div style="margin-top: 8px; padding: 8px 10px; background: #f9fafb; border-left: 3px solid #5f7a87; border-radius: 2px; font-size: 12px; color: #5f7a87; line-height: 1.5;">
                 <strong>Note:</strong> The accession_id values in your input/uploaded file must be contained within the accession_id values of the example table of selected grain.
+                For <em>A. thaliana</em>, use 1001 Genomes accession IDs (the 1,008 accessions of the k-mer table of Voichek &amp; Weigel 2020, Nat Genet 52:534); the example is flowering time at 10 &deg;C (FT10) for 876 of them.
             </div>
         </div>
 
@@ -994,7 +995,6 @@ ERR9353846\t22.05089619`
         };
 
     exampleData.ecoli1 = exampleData.ecoli;
-    exampleData.ecoli2 = exampleData.ecoli;
 
         const exampleSelect = document.getElementById('exampleSelect');
         const togglePhenotypeBtn = document.getElementById('togglePhenotypeBtn');
@@ -1010,8 +1010,22 @@ ERR9353846\t22.05089619`
             }
         }
         
-        exampleSelect.addEventListener('change', (e) => {
+        exampleSelect.addEventListener('change', async (e) => {
             const selectedValue = e.target.value;
+            // Large examples (e.g. A. thaliana) are not inlined: fetch them from the server once
+            if (selectedValue && !exampleData[selectedValue]) {
+                try {
+                    const response = await fetch(`/api/examples/${selectedValue}/pheno`);
+                    if (response.ok) {
+                        exampleData[selectedValue] = (await response.text()).trim();
+                    }
+                } catch (err) {
+                    console.error(`Failed to load example ${selectedValue}:`, err);
+                }
+                if (exampleSelect.value !== selectedValue) {
+                    return;   // selection changed while loading
+                }
+            }
             if (selectedValue && exampleData[selectedValue]) {
                 downloadExampleBtn.disabled = false;
                 togglePhenotypeBtn.disabled = false;

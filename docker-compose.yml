@@ -17,6 +17,9 @@ services:
       - SMTP_PASS=${SMTP_PASS}
       - SMTP_FROM=${SMTP_FROM:-noreply@gwas.local}
       - GWAS_RUNNER_IMAGE=${GWAS_RUNNER_IMAGE:-gwas-worker:latest}
+      - GWAS_THREADS=${GWAS_THREADS:-4}
+      - MAX_CONCURRENT_TASKS=${MAX_CONCURRENT_TASKS:-2}
+      - BASE_URL=${BASE_URL:-http://localhost:3000}
     volumes:
       - ./uploads:/app/uploads
       - /var/run/docker.sock:/var/run/docker.sock

@@ -100,6 +100,7 @@ docker run -p 3000:3000 \
 | `SMTP_PASS` | SMTP password | empty |
 | `SMTP_FROM` | Sender address | `noreply@gwas.local` |
 | `MAX_CONCURRENT_TASKS` | Max tasks running in parallel | `2` |
+| `GWAS_THREADS` | Threads per GWAS task (parallel GEMMA runs) | `4` |
 | `PROCESSING_DELAY_MS` | Demo delay (ms) | `3000` |
 | `BASE_URL` | Public base URL in emails | `http://localhost:3000` |
 | `GWAS_RUNNER_IMAGE` | Runner image tag | `gwas-worker:latest` |
@@ -189,8 +190,90 @@ GET /health
 
 Use exactly two columns per non-empty line.
 
-When uploading, `selectedGrain` must be one of the configured examples (currently `ecoli1` or `ecoli2`).
-The first column values are validated against the selected example phenotype file.
+When uploading, `selectedGrain` must be one of the configured datasets (`ecoli1` or `athaliana`).
+The first column values are validated against the dataset's accession list (`kmers_table.names` for
+`athaliana`) or, if none is configured, against the selected example phenotype file.
+
+## Deploying on a server (Docker Compose)
+
+1. Put the large dataset files in place on the server (`gwasScripts/<dataset>/kmers_table.table`, `.kinship`,
+   optional `reference/genome.*.ebwt`; see "A. thaliana dataset"). They must be real files or hard links inside
+   `gwasScripts/`: the worker sees that directory through a bind mount, and symlinks to outside it do not resolve.
+   They are excluded from git and from the web image (`.dockerignore`).
+2. In `.env`: `BASE_URL` = the address users open (used for links in emails, e.g. `https://gwas.example.org`),
+   `GWAS_THREADS`, `MAX_CONCURRENT_TASKS`, and real SMTP settings instead of MailHog.
+3. Memory: an A. thaliana task with 32 threads needs up to ~90 GB RAM; choose `GWAS_THREADS` and
+   `MAX_CONCURRENT_TASKS` so concurrent tasks fit.
+4. `docker compose up -d --build`. For public access put a reverse proxy with HTTPS (e.g. nginx, Caddy) in front of
+   port 3000.
+
+Task state survives restarts. It is saved to `uploads/tasks.json` (and each task's log to `uploads/logs/`)
+every few seconds and when the app stops. On startup:
+
+- finished tasks come back as they were, so their status pages and download links keep working;
+- queued tasks go back into the queue in the same order;
+- tasks that were running when the app stopped are queued again and run from the start (any leftover run of
+  them in the worker is stopped first);
+- a queued or running task whose uploaded input file is gone is marked failed with a request to resubmit.
+
+Archives are deleted after `ARCHIVE_RETENTION_DAYS`; finished task records and their logs are removed after twice
+that. Keep `uploads/` on the host (the compose file already mounts `./uploads`) so this survives container rebuilds.
+
+Anyone who can open the page can submit tasks.
+
+## Result report
+
+After kmersGWAS, `gwasScripts/07_report.py` (python3 + matplotlib; bowtie for positions) writes `report/` into the
+result folder, so it is part of the downloaded archive:
+
+- `report.html`: summary (accessions uploaded/analysed, thresholds, k-mers passing), warnings, figures, top k-mers
+- `fig_ranked_kmers.png`, `fig_permutation_null.png`, `fig_phenotype.png`
+- `fig_manhattan.png` and k-mer positions, only if the dataset has `reference/genome.*.ebwt`
+- `significant_kmers.tsv` (k-mers passing the 10% threshold, with positions) and `significant_kmers.fa` (for BLAST)
+
+The Manhattan plot shows only the k-mers tested exactly in step 2 (`--kmers_number`), and k-mers that do not map
+uniquely are listed but not plotted. A failed report does not fail the task. An optional `about.txt` in the dataset
+directory (description, citation) is shown in the report.
+
+## Datasets
+
+Each dataset is a directory `gwasScripts/<dir>/` holding `kmers_table.table`, `kmers_table.names` and
+`kmers_table.kinship`, plus an example phenotype. Datasets are configured in `EXAMPLE_GRAINS` in `server.js`
+(directory, example, accession list, `--kmers_number`). The server passes the selected dataset to
+`06_run_gwas.sh` as `GWAS_DATASET_DIR` and `GWAS_KMERS_NUMBER`.
+
+| Key | Directory | Accessions | `--kmers_number` | Kinship |
+|---|---|---|---|---|
+| `ecoli1` | `E_Coli_1` | as in example | 100000 | — |
+| `athaliana` | `A_thaliana_1001G` | 1,008 (1001 Genomes IDs) | 10001 | SNP-based |
+
+### A. thaliana dataset
+
+The k-mer table of Voichek & Weigel 2020 (Nat Genet 52:534), 1,008 accessions of the 1001 Genomes, from
+[Zenodo 3596255](https://zenodo.org/record/3596255). Settings follow the paper (program defaults, `--kmers_number 10001`,
+100 permutations); with them the FT10 example reproduces the paper's k-mer P values exactly. Please cite the
+paper when using this dataset.
+
+`kmers_table.names` and the example `FT10.pheno` (flowering time at 10 °C, the 876 accessions used in the paper) are in
+the repository. The table (59.7 GB) and kinship are not; download and place them once:
+
+```bash
+wget -O A_thaliana_1001G_kmers_table.tar.gz https://zenodo.org/api/records/3596255/files/A_thaliana_1001G_kmers_table.tar.gz/content
+md5sum A_thaliana_1001G_kmers_table.tar.gz        # 3e5eb108831f1b0939314241ecb261c6
+tar -xzf A_thaliana_1001G_kmers_table.tar.gz
+# copy, or hard-link if on the same filesystem, into the dataset directory:
+ln A_thaliana_1001G_kmers_table/kmers_table.table   gwasScripts/A_thaliana_1001G/
+ln A_thaliana_1001G_kmers_table/kmers_table.kinship gwasScripts/A_thaliana_1001G/
+```
+
+For positions and a Manhattan plot in the report, also add a bowtie (v1) index of TAIR10 as
+`gwasScripts/A_thaliana_1001G/reference/genome.*.ebwt` (e.g. `bowtie-build TAIR10.fa genome`; not in git).
+
+Symbolic links do not work here: the worker container only sees `gwasScripts/`. `kmers_table.kinship` in that
+archive is the authors' SNP-based kinship (used by the paper); `kinship_based_on_kmers_table` is not needed.
+
+Resources: one A. thaliana task with 32 threads took ~18 min and up to ~90 GB RAM. Set `GWAS_THREADS` and
+`MAX_CONCURRENT_TASKS` so that concurrent tasks fit in the server's memory.
 
 CSV example:
 

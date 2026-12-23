@@ -12,19 +12,33 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const MAX_CONCURRENT_TASKS = Number(process.env.MAX_CONCURRENT_TASKS || 2);
 const PROCESSING_DELAY_MS = Number(process.env.PROCESSING_DELAY_MS || 3000);
+// Threads passed to 06_run_gwas.sh (parallel GEMMA runs per task); must be a positive integer.
+const GWAS_THREADS = Math.max(1, parseInt(process.env.GWAS_THREADS, 10) || 4);
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
 const GWAS_RUNNER_IMAGE = process.env.GWAS_RUNNER_IMAGE || 'gwas-worker:latest';
 const ARCHIVE_RETENTION_DAYS = Number(process.env.ARCHIVE_RETENTION_DAYS || 7);
 const ARCHIVE_RETENTION_MS = ARCHIVE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const ARCHIVE_CLEANUP_INTERVAL_MS = Number(process.env.ARCHIVE_CLEANUP_INTERVAL_MS || 60 * 60 * 1000);
+// Datasets users can run against. Each lives in gwasScripts/<datasetDir>/ with kmers_table.{table,names,kinship}
+// (mounted in the worker at /opt/gwasScripts/<datasetDir>).
+//   phenoFilePath      example phenotype shown/downloadable in the web page
+//   accessionsFilePath allowed accession_id values; defaults to the example phenotype's accessions
+//   kmersNumber        kmers_gwas.py --kmers_number (k-mers kept from step 1 for exact GEMMA tests)
 const EXAMPLE_GRAINS = {
     ecoli1: {
-        label: 'E. coli 1',
-        phenoFilePath: path.join(__dirname, 'gwasScripts', 'E_Coli_1', 'resistence.pheno')
+        label: 'E. coli',
+        datasetDir: 'E_Coli_1',
+        phenoFilePath: path.join(__dirname, 'gwasScripts', 'E_Coli_1', 'resistence.pheno'),
+        kmersNumber: 100000
     },
-    ecoli2: {
-        label: 'E. coli 2',
-        phenoFilePath: path.join(__dirname, 'gwasScripts', 'E_Coli_2', 'resistence.pheno')
+    // Voichek & Weigel 2020 (Nat Genet 52:534) table, Zenodo 3596255; kinship is SNP-based.
+    // Example = FT10 flowering time for the 876 accessions in the table; settings as in the paper.
+    athaliana: {
+        label: 'A. thaliana 1001G (1,008 accessions)',
+        datasetDir: 'A_thaliana_1001G',
+        phenoFilePath: path.join(__dirname, 'gwasScripts', 'A_thaliana_1001G', 'FT10.pheno'),
+        accessionsFilePath: path.join(__dirname, 'gwasScripts', 'A_thaliana_1001G', 'kmers_table.names'),
+        kmersNumber: 10001
     }
 };
 
@@ -61,11 +75,136 @@ const transporter = nodemailer.createTransport({
     } : undefined
 });
 
-// Task storage (simple in-memory storage; use database in production)
+// Task storage: kept in memory and saved to uploads/ so it survives restarts
 const tasks = {};
 const taskQueue = [];
 const taskLogs = {};  // Store each task's logs
 let activeTaskCount = 0;
+
+// ---- Persistent task state ----
+// uploads/tasks.json holds every task record and the queue order;
+// uploads/logs/<taskId>.log holds each task's log lines.
+// On startup, finished tasks are restored as they were, queued tasks are re-queued,
+// and tasks that were running when the server stopped are re-queued to run again.
+const stateFilePath = path.join(uploadsDir, 'tasks.json');
+const logsDir = path.join(uploadsDir, 'logs');
+if (!fs.existsSync(logsDir)) {
+    fs.mkdirSync(logsDir);
+}
+const STATE_SAVE_INTERVAL_MS = 5000;
+// Finished task records are kept this long after completion (the archive itself
+// is deleted after ARCHIVE_RETENTION_MS); then the record and its log are removed.
+const TASK_RECORD_RETENTION_MS = 2 * ARCHIVE_RETENTION_MS;
+const savedLogLengths = {};
+let lastSavedState = '';
+
+function writeFileAtomic(filePath, content) {
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, content);
+    fs.renameSync(tmpPath, filePath);
+}
+
+function saveState() {
+    try {
+        const snapshot = JSON.stringify({ version: 1, tasks, queue: taskQueue });
+        if (snapshot !== lastSavedState) {
+            writeFileAtomic(stateFilePath, snapshot);
+            lastSavedState = snapshot;
+        }
+
+        Object.keys(taskLogs).forEach((taskId) => {
+            const lines = taskLogs[taskId] || [];
+            if (savedLogLengths[taskId] !== lines.length) {
+                writeFileAtomic(path.join(logsDir, `${taskId}.log`), lines.join('\n'));
+                savedLogLengths[taskId] = lines.length;
+            }
+        });
+    } catch (error) {
+        console.error(`[State] Failed to save task state: ${error.message}`);
+    }
+}
+
+function loadState() {
+    if (!fs.existsSync(stateFilePath)) {
+        return;
+    }
+
+    let saved;
+    try {
+        saved = JSON.parse(fs.readFileSync(stateFilePath, 'utf8'));
+    } catch (error) {
+        console.error(`[State] Could not read ${stateFilePath}; starting with no tasks: ${error.message}`);
+        return;
+    }
+
+    const interrupted = [];
+    Object.values(saved.tasks || {}).forEach((task) => {
+        if (!task || !task.id) {
+            return;
+        }
+
+        ['createdAt', 'startedAt', 'completedAt'].forEach((key) => {
+            if (task[key]) {
+                task[key] = new Date(task[key]);
+            }
+        });
+        // Re-derive paths and links from this deployment's settings
+        if (task.filePath) {
+            task.filePath = path.join(uploadsDir, path.basename(task.filePath));
+        }
+        if (task.archiveFilePath) {
+            task.archiveFilePath = path.join(uploadsDir, path.basename(task.archiveFilePath));
+            task.downloadUrl = `${BASE_URL}/api/download/${task.id}`;
+        }
+
+        tasks[task.id] = task;
+        const logPath = path.join(logsDir, `${task.id}.log`);
+        taskLogs[task.id] = fs.existsSync(logPath)
+            ? fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean)
+            : [];
+        savedLogLengths[task.id] = taskLogs[task.id].length;
+
+        if (task.status === 'running') {
+            interrupted.push(task.id);
+        }
+    });
+
+    // Interrupted tasks go first, then queued tasks in their saved order
+    const queued = (saved.queue || []).filter((id) => tasks[id] && tasks[id].status === 'queued');
+    Object.values(tasks).forEach((task) => {
+        if (task.status === 'queued' && !queued.includes(task.id)) {
+            queued.push(task.id);
+        }
+    });
+
+    const now = () => `[${new Date().toLocaleTimeString()}]`;
+    [...interrupted, ...queued].forEach((taskId) => {
+        const task = tasks[taskId];
+        if (!task.filePath || !fs.existsSync(task.filePath)) {
+            task.status = 'failed';
+            task.stage = 'failed';
+            task.progress = 100;
+            task.completedAt = new Date();
+            task.message = '❌ Task failed: input file was lost when the server restarted. Please submit it again.';
+            taskLogs[taskId].push(`${now()} ❌ Input file missing after server restart`);
+            return;
+        }
+
+        if (interrupted.includes(taskId)) {
+            task.restarted = true;
+            taskLogs[taskId].push(`${now()} 🔁 Server restarted while this task was running; it will run again from the start`);
+        }
+        task.status = 'queued';
+        task.stage = 'queue';
+        task.progress = 0;
+        task.startedAt = null;
+        taskQueue.push(taskId);
+    });
+    updateQueuedPositions();
+
+    console.log(`[State] Restored ${Object.keys(tasks).length} task(s): ` +
+        `${interrupted.length} interrupted and re-queued, ${taskQueue.length} in queue`);
+}
 
 function isTaskArchiveExpired(task) {
     if (!task || !task.archiveExpiresAt) {
@@ -118,7 +257,32 @@ function cleanupExpiredArchives() {
         }
     });
 
-    // Best-effort cleanup for orphan archives not referenced in current in-memory tasks.
+    // Remove finished task records (and their logs) once they are past retention
+    Object.values(tasks).forEach((task) => {
+        if (!task || (task.status !== 'completed' && task.status !== 'failed') || !task.completedAt) {
+            return;
+        }
+        if (now - new Date(task.completedAt).getTime() < TASK_RECORD_RETENTION_MS) {
+            return;
+        }
+        if (task.archiveFilePath) {
+            clearTaskArchive(task.id, 'expired');
+        }
+        delete tasks[task.id];
+        delete taskLogs[task.id];
+        delete savedLogLengths[task.id];
+        const logPath = path.join(logsDir, `${task.id}.log`);
+        if (fs.existsSync(logPath)) {
+            try {
+                fs.unlinkSync(logPath);
+            } catch (error) {
+                console.error(`[Archive Cleanup] Failed to delete log for task ${task.id}: ${error.message}`);
+            }
+        }
+        console.log(`[Archive Cleanup] Removed old task record ${task.id}`);
+    });
+
+    // Best-effort cleanup for orphan archives not referenced in current tasks.
     try {
         const files = fs.readdirSync(uploadsDir);
         files
@@ -134,6 +298,8 @@ function cleanupExpiredArchives() {
     } catch (error) {
         console.error(`[Archive Cleanup] Failed to scan uploads: ${error.message}`);
     }
+
+    saveState();
 }
 
 /**
@@ -323,20 +489,34 @@ function validateAccessionsAgainstExampleRows(inputRows, grainKey) {
         };
     }
 
-    if (!fs.existsSync(example.phenoFilePath)) {
-        return {
-            ok: false,
-            message: `Example file not found: ${example.phenoFilePath}`
-        };
-    }
+    let exampleAccessions;
+    if (example.accessionsFilePath) {
+        // one accession_id per line (kmers_table.names)
+        if (!fs.existsSync(example.accessionsFilePath)) {
+            return {
+                ok: false,
+                message: `Accession list not found for ${example.label}`
+            };
+        }
+        exampleAccessions = new Set(fs.readFileSync(example.accessionsFilePath, 'utf8')
+            .split('\n').map((line) => line.trim()).filter((line) => line.length > 0));
+    } else {
+        if (!fs.existsSync(example.phenoFilePath)) {
+            return {
+                ok: false,
+                message: `Example file not found: ${example.phenoFilePath}`
+            };
+        }
 
-    const exampleContent = fs.readFileSync(example.phenoFilePath, 'utf8');
-    const exampleValidation = validateAndParseTableData(exampleContent);
-    if (!exampleValidation.ok) {
-        return {
-            ok: false,
-            message: `Example file format is invalid for ${example.label}`
-        };
+        const exampleContent = fs.readFileSync(example.phenoFilePath, 'utf8');
+        const exampleValidation = validateAndParseTableData(exampleContent);
+        if (!exampleValidation.ok) {
+            return {
+                ok: false,
+                message: `Example file format is invalid for ${example.label}`
+            };
+        }
+        exampleAccessions = new Set(extractAccessionsFromRows(exampleValidation.rows));
     }
 
     const inputAccessions = extractAccessionsFromRows(inputRows);
@@ -347,7 +527,6 @@ function validateAccessionsAgainstExampleRows(inputRows, grainKey) {
         };
     }
 
-    const exampleAccessions = new Set(extractAccessionsFromRows(exampleValidation.rows));
     const missingAccessions = [];
 
     for (const accession of inputAccessions) {
@@ -399,7 +578,7 @@ async function executeCopyCommand(filePath, targetPath, containerName) {
 /**
  * Execute GWAS script in Docker container
  */
-async function executeRunnerTask(sharedContainerName, inputFilePath, taskId) {
+async function executeRunnerTask(sharedContainerName, inputFilePath, taskId, grainKey) {
     // Initialize task logs
     if (!taskLogs[taskId]) {
         taskLogs[taskId] = [];
@@ -412,11 +591,19 @@ async function executeRunnerTask(sharedContainerName, inputFilePath, taskId) {
     };
 
     const outputPath = `/data/output/output_${taskId}`;
+    const dataset = getExampleGrainConfig(grainKey);
+    if (!dataset) {
+        addLog(`❌ Unknown dataset: ${grainKey}`);
+        throw { success: false, message: `Unknown dataset: ${grainKey}` };
+    }
+    // Per-dataset settings for 06_run_gwas.sh (values come from EXAMPLE_GRAINS, not from the user)
+    const datasetEnv = `-e GWAS_DATASET_DIR=/opt/gwasScripts/${dataset.datasetDir} -e GWAS_KMERS_NUMBER=${dataset.kmersNumber} -e "GWAS_DATASET_LABEL=${dataset.label}"`;
 
     addLog(`Container name: ${sharedContainerName}`);
+    addLog(`Dataset: ${dataset.label} (${dataset.datasetDir}), kmers_number ${dataset.kmersNumber}`);
     addLog(`Input phenotype: ${inputFilePath}`);
     addLog(`Output directory: ${outputPath}`);
-    addLog(`Execute: cd /opt/gwasScripts && bash ./06_run_gwas.sh 31 <uploaded_pheno_file> 4 <output_dir>`);
+    addLog(`Execute: cd /opt/gwasScripts && bash ./06_run_gwas.sh 31 <uploaded_pheno_file> ${GWAS_THREADS} <output_dir>`);
     addLog(`Starting GWAS analysis...`);
 
     return new Promise((resolve, reject) => {
@@ -424,7 +611,7 @@ async function executeRunnerTask(sharedContainerName, inputFilePath, taskId) {
         const escapedOutputPath = String(outputPath).replace(/"/g, '\\"');
         // Execute script inside container after changing to script directory
         const child = require('child_process').exec(
-            `docker exec ${sharedContainerName} bash -c "set -e; cd /opt/gwasScripts && bash ./06_run_gwas.sh 31 \"${escapedInputFilePath}\" 4 \"${escapedOutputPath}\""`,
+            `docker exec ${datasetEnv} ${sharedContainerName} bash -c "set -e; cd /opt/gwasScripts && bash ./06_run_gwas.sh 31 \"${escapedInputFilePath}\" ${GWAS_THREADS} \"${escapedOutputPath}\""`,
             {
                 maxBuffer: 20 * 1024 * 1024  // 20MB buffer
             },
@@ -527,7 +714,8 @@ async function sendTaskReceivedEmail(email, taskId, taskName, status, queuePosit
             <p><strong>Task Name:</strong> ${taskName}</p>
             <p><strong>Current Status:</strong> ${statusLabel}</p>
             ${queueText}
-            <p><strong>Status API:</strong> <code>${BASE_URL}/api/status/${taskId}</code></p>
+            <p><strong>Track your task:</strong> <a href="${BASE_URL}/task/${taskId}">${BASE_URL}/task/${taskId}</a></p>
+            <p style="color: #999; font-size: 12px;">Status API (JSON): ${BASE_URL}/api/status/${taskId}</p>
             <hr>
             <p style="color: #999; font-size: 12px;">This is an auto-generated confirmation email.</p>
         `
@@ -562,6 +750,7 @@ async function processTask(taskId) {
     task.message = 'Task started. Preparing data...';
     taskLogs[taskId].push(`[${new Date().toLocaleTimeString()}] ✅ Task started`);
     taskLogs[taskId].push(`[${new Date().toLocaleTimeString()}] Task ID: ${taskId}`);
+    saveState();
 
     const containerName = process.env.DOCKER_CONTAINER || 'gwas-worker';
 
@@ -578,6 +767,17 @@ async function processTask(taskId) {
             taskLogs[taskId].push(`[${new Date().toLocaleTimeString()}] ✅ Docker container started`);
         }
 
+        if (task.restarted) {
+            // A run interrupted by a server restart may still be going in the worker
+            try {
+                await runCommand('docker', ['exec', containerName, 'pkill', '-f', `output_${taskId}`]);
+                taskLogs[taskId].push(`[${new Date().toLocaleTimeString()}] ℹ️ Stopped the leftover run from before the restart`);
+            } catch (e) {
+                // pkill exits non-zero when nothing matched
+            }
+            task.restarted = false;
+        }
+
         await sleep(Math.max(500, Math.floor(PROCESSING_DELAY_MS / 2)));
         task.progress = 60;
         task.message = 'Copying input file to shared data volume...';
@@ -586,7 +786,7 @@ async function processTask(taskId) {
         task.stage = 'gwas';
         task.progress = 80;
         task.message = 'Running GWAS analysis script...';
-        const runnerResult = await executeRunnerTask(containerName, copyResult.remoteFilePath, task.id);
+        const runnerResult = await executeRunnerTask(containerName, copyResult.remoteFilePath, task.id, task.selectedGrain);
 
         task.stage = 'archive';
         task.progress = 92;
@@ -655,6 +855,7 @@ async function processTask(taskId) {
                 console.error(`[Task ${task.id}] Failed to clean up file: ${e.message}`);
             }
         }
+        saveState();
     }
 }
 
@@ -762,6 +963,7 @@ app.post('/api/upload', async (req, res) => {
         taskQueue.push(taskId);
         updateQueuedPositions();
         tryStartQueuedTasks();
+        saveState();
 
         // Send immediate confirmation email once task is accepted
         const acceptedTask = tasks[taskId];
@@ -942,7 +1144,7 @@ app.get('/api/examples/:grain/download', (req, res) => {
     }
 
     res.setHeader('Content-Type', 'text/tab-separated-values; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${req.params.grain}_resistence.pheno"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${req.params.grain}_${path.basename(example.phenoFilePath)}"`);
     res.send(fs.readFileSync(example.phenoFilePath, 'utf8'));
 });
 
@@ -1030,6 +1232,8 @@ app.get('/health', (req, res) => {
 /**
  * Start server
  */
+loadState();
+
 app.listen(PORT, () => {
     console.log(`\n========================================`);
     console.log(`🚀 GWAS Web service started`);
@@ -1038,12 +1242,24 @@ app.listen(PORT, () => {
     console.log(`🐳 Docker container: ${process.env.DOCKER_CONTAINER || 'not specified'}`);
     console.log(`🧬 Runner image: ${GWAS_RUNNER_IMAGE}`);
     console.log(`⏱️  Max concurrent tasks: ${MAX_CONCURRENT_TASKS}`);
+    console.log(`🧵 GWAS threads per task: ${GWAS_THREADS}`);
     console.log(`🧪 Demo delay (instead of real GWAS): ${PROCESSING_DELAY_MS}ms`);
     console.log(`🗃️  Archive retention: ${ARCHIVE_RETENTION_DAYS} days`);
     console.log(`========================================\n`);
 
     cleanupExpiredArchives();
     setInterval(cleanupExpiredArchives, ARCHIVE_CLEANUP_INTERVAL_MS);
+    setInterval(saveState, STATE_SAVE_INTERVAL_MS);
+    tryStartQueuedTasks();
+});
+
+// Save state when the container or process is stopped
+['SIGTERM', 'SIGINT'].forEach((signal) => {
+    process.on(signal, () => {
+        console.log(`Received ${signal}; saving task state and exiting`);
+        saveState();
+        process.exit(0);
+    });
 });
 
 // Error handling
@@ -1053,5 +1269,6 @@ process.on('unhandledRejection', (reason, promise) => {
 
 process.on('uncaughtException', (error) => {
     console.error('Uncaught exception:', error);
+    saveState();
     process.exit(1);
 });
